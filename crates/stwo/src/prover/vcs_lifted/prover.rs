@@ -11,7 +11,7 @@ use crate::core::vcs_lifted::merkle_hasher::MerkleHasherLifted;
 use crate::core::vcs_lifted::verifier::{
     ExtendedMerkleDecommitmentLifted, MerkleDecommitmentLifted, MerkleDecommitmentLiftedAux,
 };
-use crate::prover::backend::{Col, Column};
+use crate::prover::backend::{Col, Column, ColumnOps};
 
 /// Represents the prover side of a Merkle commitment scheme.
 #[derive(Debug)]
@@ -100,20 +100,25 @@ impl<B: MerkleOpsLifted<H>, H: MerkleHasherLifted> MerkleProverLifted<B, H> {
         columns: Vec<&Col<B, BaseField>>,
     ) -> (ColumnVec<Vec<BaseField>>, ExtendedMerkleDecommitmentLifted<H>) {
         // Prepare output buffers.
-        let mut queried_values: ColumnVec<Vec<BaseField>> = vec![];
         let mut decommitment = MerkleDecommitmentLifted::<H>::default();
         let mut all_node_values: Vec<HashMap<usize, <H as Hasher>::Hash>> = vec![];
 
-        // Compute the queried values.
+        // Compute the queried values: the columns of one size are read at the same positions, in
+        // one gather per size.
         let max_log_size = self.layers.len() - 1;
-        for col in columns.iter() {
-            let log_size = col.len().ilog2() as usize;
-            let shift = max_log_size - log_size;
-            let res: Vec<_> = query_positions
+        let mut queried_values: ColumnVec<Vec<BaseField>> = vec![vec![]; columns.len()];
+        let by_log_size = (0..columns.len()).into_group_map_by(|&i| columns[i].len().ilog2());
+        for (log_size, indices) in by_log_size {
+            let shift = max_log_size - log_size as usize;
+            let positions = query_positions
                 .iter()
-                .map(|pos| col.at((pos >> (shift + 1) << 1) + (pos & 1)))
-                .collect();
-            queried_values.push(res);
+                .map(|pos| (pos >> (shift + 1) << 1) + (pos & 1))
+                .collect_vec();
+            let group = indices.iter().map(|&i| columns[i]).collect_vec();
+            let values = <B as ColumnOps<BaseField>>::gather(&group, &positions);
+            for (i, column_values) in indices.into_iter().zip(values) {
+                queried_values[i] = column_values;
+            }
         }
 
         let mut prev_layer_queries: Vec<usize> =
@@ -128,24 +133,29 @@ impl<B: MerkleOpsLifted<H>, H: MerkleHasherLifted> MerkleProverLifted<B, H> {
             let mut curr_layer_queries: Vec<usize> = vec![];
 
             // Each layer node is a hash of column values as previous layer hashes.
-            // Prepare the previous layer hashes to read from.
+            // Prepare the previous layer hashes to read from: both children of every queried
+            // node, in one gather.
             let prev_layer_hashes = self.layers.get(layer_log_size + 1).unwrap();
             // All chunks have either length 1 (only one child is present) or 2 (both children are
             // present).
-            for queries_chunk in prev_layer_queries.as_slice().chunk_by(|a, b| a ^ 1 == *b) {
+            let chunks = prev_layer_queries.as_slice().chunk_by(|a, b| a ^ 1 == *b).collect_vec();
+            let children =
+                chunks.iter().flat_map(|chunk| [chunk[0] & !1, chunk[0] | 1]).collect_vec();
+            let [hashes] = <B as ColumnOps<H::Hash>>::gather(&[prev_layer_hashes], &children)
+                .try_into()
+                .unwrap_or_else(|_| unreachable!());
+            for (queries_chunk, pair) in chunks.iter().zip(hashes.chunks_exact(2)) {
                 let first = queries_chunk[0];
                 // If the brother of `first` was not queried before, add its hash to the witness.
                 if queries_chunk.len() == 1 {
-                    decommitment.hash_witness.push(prev_layer_hashes.at(first ^ 1))
+                    decommitment.hash_witness.push(pair[(first ^ 1) & 1])
                 }
                 let curr_index = first >> 1;
                 curr_layer_queries.push(curr_index);
 
                 // Add the previous layer hashes to all_node_values.
-                all_node_values_for_layer
-                    .insert(2 * curr_index, prev_layer_hashes.at(2 * curr_index));
-                all_node_values_for_layer
-                    .insert(2 * curr_index + 1, prev_layer_hashes.at(2 * curr_index + 1));
+                all_node_values_for_layer.insert(2 * curr_index, pair[0]);
+                all_node_values_for_layer.insert(2 * curr_index + 1, pair[1]);
             }
             // Propagate queries to the next layer.
             prev_layer_queries = curr_layer_queries;

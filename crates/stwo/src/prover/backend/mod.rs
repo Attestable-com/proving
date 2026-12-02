@@ -37,6 +37,15 @@ pub trait BackendForChannel<MC: MerkleChannel>:
 pub trait ColumnOps<T> {
     type Column: Column<T>;
     fn bit_reverse_column(column: &mut Self::Column);
+
+    /// Reads every column at the same positions: `result[c][i] = columns[c].at(positions[i])`.
+    ///
+    /// The prover's decommitments read many scattered elements; a backend whose columns live in
+    /// device memory reads them in one transfer instead of one per element. The default reads
+    /// element by element.
+    fn gather(columns: &[&Self::Column], positions: &[usize]) -> Vec<Vec<T>> {
+        columns.iter().map(|column| positions.iter().map(|&p| column.at(p)).collect()).collect()
+    }
 }
 
 pub type Col<B, T> = <B as ColumnOps<T>>::Column;

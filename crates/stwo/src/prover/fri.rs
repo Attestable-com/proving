@@ -394,26 +394,34 @@ impl<B: FriOps + MerkleOpsLifted<H>, H: MerkleHasherLifted> FriInnerLayerProver<
 /// deduce from previous computations but requires for decommitment and folding.
 ///
 /// Returns a map from leaf index to its value.
-fn compute_decommitment_positions_and_witness_evals(
-    column: &SecureColumnByCoords<impl PolyOps>,
+fn compute_decommitment_positions_and_witness_evals<B: PolyOps>(
+    column: &SecureColumnByCoords<B>,
     query_positions: &[usize],
     fold_step: u32,
 ) -> (Vec<usize>, Vec<QM31>, HashMap<usize, QM31>) {
-    let mut decommitment_positions = Vec::new();
+    // Every position of every folding coset a query resides in, in order.
+    let decommitment_positions = query_positions
+        .chunk_by(|a, b| a >> fold_step == b >> fold_step)
+        .flat_map(|subset_queries| {
+            let subset_start = (subset_queries[0] >> fold_step) << fold_step;
+            subset_start..subset_start + (1 << fold_step)
+        })
+        .collect_vec();
+    // Read them in one gather.
+    let coordinates =
+        <B as ColumnOps<BaseField>>::gather(&column.columns.each_ref(), &decommitment_positions);
+    let evals = (0..decommitment_positions.len())
+        .map(|i| QM31::from_m31_array(std::array::from_fn(|c| coordinates[c][i])))
+        .collect_vec();
+
     let mut witness_evals = Vec::new();
     let mut value_map = HashMap::new();
-
-    // Group queries by the folding coset they reside in.
+    let mut evals = evals.into_iter();
     for subset_queries in query_positions.chunk_by(|a, b| a >> fold_step == b >> fold_step) {
         let subset_start = (subset_queries[0] >> fold_step) << fold_step;
-        let subset_decommitment_positions = subset_start..subset_start + (1 << fold_step);
         let mut subset_queries_iter = subset_queries.iter().peekable();
-
-        for position in subset_decommitment_positions {
-            // Add decommitment position.
-            decommitment_positions.push(position);
-
-            let eval = column.at(position);
+        for position in subset_start..subset_start + (1 << fold_step) {
+            let eval = evals.next().unwrap();
             value_map.insert(position, eval);
 
             // Only add evals the verifier can't calculate.

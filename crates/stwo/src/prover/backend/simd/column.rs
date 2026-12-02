@@ -770,6 +770,24 @@ mod tests {
     use crate::prover::secure_column::SecureColumnByCoords;
 
     #[test]
+    fn gather_reads_each_column_at_the_positions() {
+        use crate::prover::backend::ColumnOps;
+        use crate::prover::backend::simd::SimdBackend;
+        let mut rng = SmallRng::seed_from_u64(0);
+        let columns: Vec<BaseColumn> =
+            (0..3).map(|_| (0..64).map(|_| rng.random::<BaseField>()).collect()).collect();
+        let positions = [5, 0, 63, 17, 5, 32];
+        let gathered = <SimdBackend as ColumnOps<BaseField>>::gather(
+            &columns.iter().collect::<Vec<_>>(),
+            &positions,
+        );
+        for (column, values) in columns.iter().zip(&gathered) {
+            let expected: Vec<BaseField> = positions.iter().map(|&p| column.at(p)).collect();
+            assert_eq!(values, &expected);
+        }
+    }
+
+    #[test]
     fn base_field_vec_from_iter_works() {
         let values: [BaseField; 30] = array::from_fn(BaseField::from);
 

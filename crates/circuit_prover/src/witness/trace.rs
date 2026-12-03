@@ -71,11 +71,14 @@ pub fn write_trace<MC: MerkleChannel, B: CircuitBackend + BackendForChannel<MC>>
     scope(|s| {
         // Eq and qm31_ops traces run for the full duration of the parent scope.
         s.spawn(|_| {
-            let (trace, log_size, lookup_data) = qm31_ops::write_trace(
-                context_values,
-                preprocessed_trace_ref,
-                &trace_generator.qm31_ops_trace_generator,
-            );
+            let (trace, log_size, lookup_data) =
+                tracing::info_span!("Witness qm31_ops").in_scope(|| {
+                    qm31_ops::write_trace(
+                        context_values,
+                        preprocessed_trace_ref,
+                        &trace_generator.qm31_ops_trace_generator,
+                    )
+                });
             let polys = interpolated::<B>(trace.to_evals(), twiddles);
             qm31_ops_result.write((polys, log_size, lookup_data));
         });
@@ -129,33 +132,42 @@ pub fn write_trace<MC: MerkleChannel, B: CircuitBackend + BackendForChannel<MC>>
         // states are consumed.
         scope(|s| {
             s.spawn(|_| {
-                let (trace, claim, icg) = triple_xor::write_trace(
-                    context_values,
-                    preprocessed_trace_ref,
-                    &verify_bitwise_xor_8_state,
-                );
+                let (trace, claim, icg) =
+                    tracing::info_span!("Witness triple_xor").in_scope(|| {
+                        triple_xor::write_trace(
+                            context_values,
+                            preprocessed_trace_ref,
+                            &verify_bitwise_xor_8_state,
+                        )
+                    });
                 triple_xor_trace_data.write(trace);
                 triple_xor_claim_icg.write((claim, icg));
             });
             s.spawn(|_| {
-                let (trace, claim, icg) = m_31_to_u_32::write_trace(
-                    context_values,
-                    preprocessed_trace_ref,
-                    &range_check_16_state,
-                );
+                let (trace, claim, icg) =
+                    tracing::info_span!("Witness m_31_to_u_32").in_scope(|| {
+                        m_31_to_u_32::write_trace(
+                            context_values,
+                            preprocessed_trace_ref,
+                            &range_check_16_state,
+                        )
+                    });
                 m_31_to_u_32_trace_data.write(trace);
                 m_31_to_u_32_claim_icg.write((claim, icg));
             });
             s.spawn(|_| {
-                let (trace, claim, icg) = blake_g_gate::write_trace(
-                    context_values,
-                    preprocessed_trace_ref,
-                    &verify_bitwise_xor_8_state,
-                    &verify_bitwise_xor_12_state,
-                    &verify_bitwise_xor_4_state,
-                    &verify_bitwise_xor_9_state,
-                    &verify_bitwise_xor_7_state,
-                );
+                let (trace, claim, icg) =
+                    tracing::info_span!("Witness blake_g_gate").in_scope(|| {
+                        blake_g_gate::write_trace(
+                            context_values,
+                            preprocessed_trace_ref,
+                            &verify_bitwise_xor_8_state,
+                            &verify_bitwise_xor_12_state,
+                            &verify_bitwise_xor_4_state,
+                            &verify_bitwise_xor_9_state,
+                            &verify_bitwise_xor_7_state,
+                        )
+                    });
                 blake_g_gate_trace_data.write(trace);
                 blake_g_gate_claim_icg.write((claim, icg));
             });
@@ -315,6 +327,7 @@ fn interpolated<B: CircuitBackend>(
     evaluations: Vec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
     twiddles: &TwiddleTree<B>,
 ) -> (Vec<CircleCoefficients<B>>, Evaluations<B>) {
+    let _span = tracing::info_span!("Upload and interpolate").entered();
     let evaluations = B::evaluations(evaluations);
     let kept = if B::INTERACTION_TRACE { evaluations.clone() } else { Vec::new() };
     (B::interpolate_columns(evaluations, twiddles), kept)

@@ -6,17 +6,25 @@ use circuit_common::preprocessed::PreProcessedTrace;
 use circuit_verifier::circuit_claim::{
     CircuitClaim, CircuitInteractionClaim, CircuitInteractionElements,
 };
-use circuit_verifier::circuit_components::PerComponent;
+use circuit_verifier::circuit_components::{N_COMPONENTS, PerComponent};
+use circuit_verifier::relations::CommonLookupElements;
 use circuits::context::U_VAR_IDX;
 use itertools::Itertools;
 use rayon::scope;
 use stwo::core::channel::MerkleChannel;
-use stwo::core::fields::qm31::QM31;
+use stwo::core::fields::m31::BaseField;
+use stwo::core::fields::qm31::{QM31, SecureField};
 use stwo::prover::TreeBuilder;
 use stwo::prover::backend::BackendForChannel;
+use stwo::prover::backend::simd::SimdBackend;
+use stwo::prover::poly::BitReversedOrder;
+use stwo::prover::poly::circle::{CircleCoefficients, CircleEvaluation};
 use stwo::prover::poly::twiddles::TwiddleTree;
+use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
+use stwo_constraint_framework::{FrameworkComponent, FrameworkEval};
 
 use crate::backend::CircuitBackend;
+use crate::circuit_air::circuit_components::{ComponentVisitor, visit_components};
 use crate::witness::components::{
     blake_g_gate, eq, m_31_to_u_32, qm31_ops, range_check_16, triple_xor, verify_bitwise_xor_4,
     verify_bitwise_xor_7, verify_bitwise_xor_8, verify_bitwise_xor_9, verify_bitwise_xor_12,
@@ -33,7 +41,7 @@ pub fn write_trace<MC: MerkleChannel, B: CircuitBackend + BackendForChannel<MC>>
     tree_builder: &mut TreeBuilder<'_, '_, B, MC>,
     trace_generator: &TraceGenerator,
     twiddles: &TwiddleTree<B>,
-) -> (CircuitClaim, PerComponent<u32>, CircuitInteractionClaimGenerator) {
+) -> (CircuitClaim, PerComponent<u32>, CircuitInteractionClaimGenerator, TraceEvaluations<B>) {
     let preprocessed_trace_ref = preprocessed_trace.as_ref();
 
     // Parent scope: eq/qm31_ops traces run as spawns alongside everything else.
@@ -68,13 +76,13 @@ pub fn write_trace<MC: MerkleChannel, B: CircuitBackend + BackendForChannel<MC>>
                 preprocessed_trace_ref,
                 &trace_generator.qm31_ops_trace_generator,
             );
-            let polys = B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles);
+            let polys = interpolated::<B>(trace.to_evals(), twiddles);
             qm31_ops_result.write((polys, log_size, lookup_data));
         });
         s.spawn(|_| {
             let (trace, log_size, lookup_data) =
                 eq::write_trace(context_values, preprocessed_trace_ref);
-            let polys = B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles);
+            let polys = interpolated::<B>(trace.to_evals(), twiddles);
             eq_result.write((polys, log_size, lookup_data));
         });
 
@@ -158,48 +166,45 @@ pub fn write_trace<MC: MerkleChannel, B: CircuitBackend + BackendForChannel<MC>>
         // write_trace calls can now run in parallel.
         s.spawn(|_| {
             let trace = unsafe { triple_xor_trace_data.assume_init() };
-            triple_xor_polys_result
-                .write(B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles));
+            triple_xor_polys_result.write(interpolated::<B>(trace.to_evals(), twiddles));
         });
         s.spawn(|_| {
             let trace = unsafe { m_31_to_u_32_trace_data.assume_init() };
-            m_31_to_u_32_polys_result
-                .write(B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles));
+            m_31_to_u_32_polys_result.write(interpolated::<B>(trace.to_evals(), twiddles));
         });
         s.spawn(|_| {
             let trace = unsafe { blake_g_gate_trace_data.assume_init() };
-            blake_g_gate_polys_result
-                .write(B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles));
+            blake_g_gate_polys_result.write(interpolated::<B>(trace.to_evals(), twiddles));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_8_state.write_trace();
-            let polys = B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles);
+            let polys = interpolated::<B>(trace.to_evals(), twiddles);
             verify_bitwise_xor_8_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_12_state.write_trace();
             // verify_bitwise_xor_12 returns Vec<CircleEvaluation> directly, not ComponentTrace.
-            let polys = B::interpolate_columns(B::evaluations(trace), twiddles);
+            let polys = interpolated::<B>(trace, twiddles);
             verify_bitwise_xor_12_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_4_state.write_trace();
-            let polys = B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles);
+            let polys = interpolated::<B>(trace.to_evals(), twiddles);
             verify_bitwise_xor_4_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_7_state.write_trace();
-            let polys = B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles);
+            let polys = interpolated::<B>(trace.to_evals(), twiddles);
             verify_bitwise_xor_7_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_9_state.write_trace();
-            let polys = B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles);
+            let polys = interpolated::<B>(trace.to_evals(), twiddles);
             verify_bitwise_xor_9_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = range_check_16_state.write_trace();
-            let polys = B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles);
+            let polys = interpolated::<B>(trace.to_evals(), twiddles);
             range_check_16_result.write((polys, interaction_claim_gen));
         });
     });
@@ -266,8 +271,10 @@ pub fn write_trace<MC: MerkleChannel, B: CircuitBackend + BackendForChannel<MC>>
         verify_bitwise_xor_9_polys,
         range_check_16_polys,
     ];
-    for polys in component_trace_polys {
+    let mut evaluations = Vec::with_capacity(component_trace_polys.len());
+    for (polys, kept) in component_trace_polys {
         tree_builder.extend_polys(polys);
+        evaluations.push(kept);
     }
 
     let output_values = ((U_VAR_IDX + 1)..(U_VAR_IDX + 1 + n_outputs))
@@ -290,7 +297,27 @@ pub fn write_trace<MC: MerkleChannel, B: CircuitBackend + BackendForChannel<MC>>
             verify_bitwise_xor_9: verify_bitwise_xor_9_interaction_claim_gen,
             range_check_16: range_check_16_interaction_claim_gen,
         },
+        evaluations,
     )
+}
+
+/// Every component's base trace evaluations in `ComponentList` order, kept from the trace's
+/// commitment when the backend makes the interaction traces
+/// ([`CircuitBackend::INTERACTION_TRACE`]), otherwise empty.
+pub type TraceEvaluations<B> = Vec<Evaluations<B>>;
+
+/// A component's columns as evaluations of the backend.
+pub type Evaluations<B> = Vec<CircleEvaluation<B, BaseField, BitReversedOrder>>;
+
+/// A component's base trace evaluations as the backend's, interpolated; the evaluations kept
+/// when the backend makes the interaction traces.
+fn interpolated<B: CircuitBackend>(
+    evaluations: Vec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
+    twiddles: &TwiddleTree<B>,
+) -> (Vec<CircleCoefficients<B>>, Evaluations<B>) {
+    let evaluations = B::evaluations(evaluations);
+    let kept = if B::INTERACTION_TRACE { evaluations.clone() } else { Vec::new() };
+    (B::interpolate_columns(evaluations, twiddles), kept)
 }
 
 pub struct CircuitInteractionClaimGenerator {
@@ -424,4 +451,84 @@ pub fn write_interaction_trace<MC: MerkleChannel, B: CircuitBackend + BackendFor
     }
 
     CircuitInteractionClaim { claimed_sums }
+}
+
+/// [`write_interaction_trace`] made by the backend ([`CircuitBackend::interaction_trace`]) from
+/// the preprocessed trace's evaluations and every component's base trace evaluations
+/// (`trace_evaluations`, in `ComponentList` order), the components taken as
+/// [`CircuitComponents::on`](crate::circuit_air::circuit_components::CircuitComponents::on)
+/// builds them; the columns are committed in the same order as the host's.
+pub fn write_backend_interaction_trace<
+    MC: MerkleChannel,
+    B: CircuitBackend + BackendForChannel<MC>,
+>(
+    component_log_sizes: &PerComponent<u32>,
+    preprocessed_column_ids: &[PreProcessedColumnId],
+    preprocessed_evaluations: &[CircleEvaluation<B, BaseField, BitReversedOrder>],
+    trace_evaluations: TraceEvaluations<B>,
+    tree_builder: &mut TreeBuilder<'_, '_, B, MC>,
+    interaction_elements: &CircuitInteractionElements,
+    twiddles: &TwiddleTree<B>,
+) -> CircuitInteractionClaim {
+    struct Interaction<'a, B: CircuitBackend> {
+        relation: &'a CommonLookupElements,
+        preprocessed: &'a [CircleEvaluation<B, BaseField, BitReversedOrder>],
+        traces: std::vec::IntoIter<Vec<CircleEvaluation<B, BaseField, BitReversedOrder>>>,
+    }
+    impl<B: CircuitBackend> ComponentVisitor for Interaction<'_, B> {
+        type Output = (Vec<CircleEvaluation<B, BaseField, BitReversedOrder>>, SecureField);
+        fn visit<E: FrameworkEval + Sync + 'static>(
+            &mut self,
+            component: FrameworkComponent<E>,
+        ) -> Self::Output {
+            let trace = self.traces.next().expect("a base trace per component");
+            B::interaction_trace(&component, self.relation, self.preprocessed, &trace)
+        }
+    }
+    assert_eq!(trace_evaluations.len(), N_COMPONENTS, "a base trace per component");
+    let relation = &interaction_elements.common_lookup_elements;
+    let made = visit_components(
+        relation,
+        &PerComponent::default(),
+        component_log_sizes,
+        preprocessed_column_ids,
+        &mut Interaction {
+            relation,
+            preprocessed: preprocessed_evaluations,
+            traces: trace_evaluations.into_iter(),
+        },
+    );
+    let mut claimed_sums = [SecureField::default(); N_COMPONENTS];
+    for ((evaluations, claimed_sum), sum) in made.into_iter().zip(&mut claimed_sums) {
+        tree_builder.extend_polys(B::interpolate_columns(evaluations, twiddles));
+        *sum = claimed_sum;
+    }
+    let [
+        eq,
+        qm31_ops,
+        triple_xor,
+        m_31_to_u_32,
+        blake_g_gate,
+        verify_bitwise_xor_8,
+        verify_bitwise_xor_12,
+        verify_bitwise_xor_4,
+        verify_bitwise_xor_7,
+        verify_bitwise_xor_9,
+        range_check_16,
+    ] = claimed_sums;
+    CircuitInteractionClaim {
+        claimed_sums: PerComponent {
+            eq,
+            qm31_ops,
+            triple_xor,
+            m_31_to_u_32,
+            blake_g_gate,
+            verify_bitwise_xor_8,
+            verify_bitwise_xor_12,
+            verify_bitwise_xor_4,
+            verify_bitwise_xor_7,
+            verify_bitwise_xor_9,
+            range_check_16,
+        },
+    }
 }

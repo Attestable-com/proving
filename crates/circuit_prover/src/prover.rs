@@ -8,6 +8,7 @@ use circuits_stark_verifier::proof::{Proof, ProofConfig};
 use circuits_stark_verifier::proof_from_stark_proof::{nonce_value, proof_from_stark_proof};
 use num_traits::Zero;
 use stwo::core::channel::{Channel, MerkleChannel};
+use stwo::core::fields::m31::BaseField;
 use stwo::core::fields::qm31::QM31;
 use stwo::core::pcs::PcsConfig;
 use stwo::core::poly::circle::CanonicCoset;
@@ -17,6 +18,8 @@ use stwo::core::vcs_lifted::blake2_merkle::{Blake2sM31MerkleChannel, Blake2sMerk
 use stwo::prover::backend::BackendForChannel;
 pub use stwo::prover::backend::simd::SimdBackend;
 pub use stwo::prover::mempool::BaseColumnPool;
+use stwo::prover::poly::BitReversedOrder;
+use stwo::prover::poly::circle::CircleEvaluation;
 use stwo::prover::poly::twiddles::TwiddleTree;
 use stwo::prover::{
     CommitmentSchemeProver, CommitmentTreeProver, ComponentProver, ProvingError, prove_ex,
@@ -27,7 +30,9 @@ use crate::backend::CircuitBackend;
 use crate::batching_grind::{BatchingGrindMerkleChannel, GrindBits, GrindNonces};
 use crate::circuit_air::circuit_components::CircuitComponents;
 use crate::circuit_hash::compute_circuit_hash;
-use crate::witness::trace::{TraceGenerator, write_interaction_trace, write_trace};
+use crate::witness::trace::{
+    TraceGenerator, write_backend_interaction_trace, write_interaction_trace, write_trace,
+};
 
 const COMPOSITION_POLYNOMIAL_LOG_DEGREE_BOUND: u32 = 1;
 
@@ -91,18 +96,49 @@ pub fn prove_circuit_assignment_with_grinds<B>(
 where
     B: CircuitBackend + BackendForChannel<BatchingGrindMerkleChannel<Blake2sM31MerkleChannel>>,
 {
-    let (twiddles, preprocessed_tree) = commit_preprocessed::<
-        BatchingGrindMerkleChannel<Blake2sM31MerkleChannel>,
-        B,
-    >(preprocessed_circuit, base_column_pool, pcs_config);
-    prove_circuit_with_precompute_and_grinds::<Blake2sM31MerkleChannel, B>(
-        base_column_pool,
-        &twiddles,
+    let commitment = commit_preprocessed::<BatchingGrindMerkleChannel<Blake2sM31MerkleChannel>, B>(
         preprocessed_circuit,
-        MaybeOwned::Owned(preprocessed_tree),
+        base_column_pool,
+        pcs_config,
+    );
+    prove_circuit_with_commitment_and_grinds::<Blake2sM31MerkleChannel, B>(
         values,
+        preprocessed_circuit,
+        &commitment,
+        base_column_pool,
         pcs_config,
         grinds,
+    )
+}
+
+/// [`prove_circuit_assignment_with_grinds`] against a preprocessed commitment made by
+/// [`commit_preprocessed`] for this circuit, `base_column_pool` and `pcs_config`: the
+/// commitment is the same for every assignment of the circuit, so a caller proving several may
+/// make it once.
+pub fn prove_circuit_with_commitment_and_grinds<MC, B>(
+    values: &[QM31],
+    preprocessed_circuit: &PreprocessedCircuit,
+    commitment: &PreprocessedCommitment<B, BatchingGrindMerkleChannel<MC>>,
+    base_column_pool: &BaseColumnPool<B>,
+    pcs_config: PcsConfig,
+    grinds: GrindBits,
+) -> Result<CircuitProof<MC::H>, ProvingError>
+where
+    MC: MerkleChannel,
+    SimdBackend: BackendForChannel<MC>,
+    B: CircuitBackend + BackendForChannel<BatchingGrindMerkleChannel<MC>>,
+{
+    prove_circuit_on_channel::<BatchingGrindMerkleChannel<MC>, B>(
+        base_column_pool,
+        &commitment.twiddles,
+        preprocessed_circuit,
+        MaybeOwned::Borrowed(&commitment.tree),
+        Some(&commitment.evaluations),
+        values,
+        pcs_config,
+        |components, channel, commitment_scheme| {
+            prove_with_grinds(components, channel, commitment_scheme, grinds)
+        },
     )
 }
 
@@ -116,24 +152,40 @@ where
     MC: MerkleChannel,
     B: CircuitBackend + BackendForChannel<MC>,
 {
-    let (twiddles, preprocessed_tree) =
+    let PreprocessedCommitment { twiddles, tree, evaluations } =
         commit_preprocessed::<MC, B>(preprocessed_circuit, base_column_pool, pcs_config);
-    prove_circuit_with_precompute::<MC, B>(
+    prove_circuit_on_channel::<MC, B>(
         base_column_pool,
         &twiddles,
         preprocessed_circuit,
-        MaybeOwned::Owned(preprocessed_tree),
+        MaybeOwned::Owned(tree),
+        Some(&evaluations),
         values,
         pcs_config,
+        |components, channel, commitment_scheme| {
+            Ok((
+                prove_ex::<B, MC>(components, channel, commitment_scheme, true)?,
+                GrindNonces::default(),
+            ))
+        },
     )
 }
 
-/// The twiddles and the committed preprocessed tree of `preprocessed_circuit`.
-fn commit_preprocessed<MC, B>(
+/// What a circuit's proofs share: the twiddles, the committed preprocessed tree and, when the
+/// backend makes the interaction traces ([`CircuitBackend::INTERACTION_TRACE`]), the
+/// preprocessed trace's evaluations (otherwise empty).
+pub struct PreprocessedCommitment<B: BackendForChannel<MC>, MC: MerkleChannel> {
+    pub twiddles: TwiddleTree<B>,
+    pub tree: CommitmentTreeProver<B, MC>,
+    pub evaluations: Vec<CircleEvaluation<B, BaseField, BitReversedOrder>>,
+}
+
+/// The [`PreprocessedCommitment`] of `preprocessed_circuit`.
+pub fn commit_preprocessed<MC, B>(
     preprocessed_circuit: &PreprocessedCircuit,
     base_column_pool: &BaseColumnPool<B>,
     pcs_config: PcsConfig,
-) -> (TwiddleTree<B>, CommitmentTreeProver<B, MC>)
+) -> PreprocessedCommitment<B, MC>
 where
     MC: MerkleChannel,
     B: CircuitBackend + BackendForChannel<MC>,
@@ -154,6 +206,7 @@ where
     );
 
     let preprocessed_trace = preprocessed_circuit.preprocessed_trace.get_trace::<B>();
+    let evaluations = if B::INTERACTION_TRACE { preprocessed_trace.clone() } else { Vec::new() };
     let preprocessed_trace_polys = B::interpolate_columns(preprocessed_trace, &twiddles);
 
     let store_polynomials_coefficients = B::STORE_COEFFICIENTS;
@@ -165,7 +218,7 @@ where
         pcs_config.preprocessed_lifting_log_size,
         base_column_pool,
     );
-    (twiddles, preprocessed_tree)
+    PreprocessedCommitment { twiddles, tree: preprocessed_tree, evaluations }
 }
 
 pub fn prove_circuit_with_precompute<'a, MC, B>(
@@ -185,6 +238,7 @@ where
         twiddles,
         preprocessed_circuit,
         preprocessed_tree,
+        None,
         values,
         pcs_config,
         |components, channel, commitment_scheme| {
@@ -245,31 +299,52 @@ where
         twiddles,
         preprocessed_circuit,
         preprocessed_tree,
+        None,
         values,
         pcs_config,
         |components, channel, commitment_scheme| {
-            channel.arm_grinds(grinds, None);
-            let proof = prove_ex::<B, BatchingGrindMerkleChannel<MC>>(
-                components,
-                channel,
-                commitment_scheme,
-                true,
-            )?;
-            match channel.disarm_grinds() {
-                Ok(outcome) => Ok((proof, outcome.nonces)),
-                Err(e) => panic!("the grinds did not run as the prover's: {e}"),
-            }
+            prove_with_grinds(components, channel, commitment_scheme, grinds)
         },
     )
 }
 
+/// The STARK prover on `MC`'s channel wrapped in
+/// [`crate::batching_grind::BatchingGrindChannel`], armed for the proofs of work of `grinds`.
+fn prove_with_grinds<MC, B>(
+    components: &[&dyn ComponentProver<B>],
+    channel: &mut <BatchingGrindMerkleChannel<MC> as MerkleChannel>::C,
+    commitment_scheme: CommitmentSchemeProver<'_, B, BatchingGrindMerkleChannel<MC>>,
+    grinds: GrindBits,
+) -> Result<(ExtendedStarkProof<MC::H>, GrindNonces), ProvingError>
+where
+    MC: MerkleChannel,
+    SimdBackend: BackendForChannel<MC>,
+    B: CircuitBackend + BackendForChannel<BatchingGrindMerkleChannel<MC>>,
+{
+    channel.arm_grinds(grinds, None);
+    let proof = prove_ex::<B, BatchingGrindMerkleChannel<MC>>(
+        components,
+        channel,
+        commitment_scheme,
+        true,
+    )?;
+    match channel.disarm_grinds() {
+        Ok(outcome) => Ok((proof, outcome.nonces)),
+        Err(e) => panic!("the grinds did not run as the prover's: {e}"),
+    }
+}
+
 /// The circuit prover on `MC`'s channel; `prove` runs the STARK prover on the components and
-/// returns the proof with the nonces of its grinds, if any.
+/// returns the proof with the nonces of its grinds, if any. `preprocessed_evaluations` are the
+/// preprocessed trace's evaluations when the backend makes the interaction traces (made here
+/// when not given).
+#[allow(clippy::too_many_arguments)]
 fn prove_circuit_on_channel<'a, MC, B>(
     base_column_pool: &BaseColumnPool<B>,
     twiddles: &TwiddleTree<B>,
     preprocessed_circuit: &PreprocessedCircuit,
     preprocessed_tree: MaybeOwned<'a, CommitmentTreeProver<B, MC>>,
+    preprocessed_evaluations: Option<&[CircleEvaluation<B, BaseField, BitReversedOrder>]>,
     values: &[QM31],
     pcs_config: PcsConfig,
     prove: impl FnOnce(
@@ -316,7 +391,8 @@ where
 
     // Base trace.
     let mut tree_builder = commitment_scheme.tree_builder();
-    let (claim, component_log_sizes, interaction_generator) = write_trace(
+    let witness_span = tracing::info_span!("Circuit witness").entered();
+    let (claim, component_log_sizes, interaction_generator, trace_evaluations) = write_trace(
         values,
         preprocessed_trace.clone(),
         *n_outputs,
@@ -324,6 +400,7 @@ where
         &trace_generator,
         twiddles,
     );
+    drop(witness_span);
 
     let circuit_hash = compute_circuit_hash::<MC::H>(
         &component_log_sizes,
@@ -341,13 +418,36 @@ where
 
     // Interaction trace.
     let mut tree_builder = commitment_scheme.tree_builder();
-    let interaction_claim = write_interaction_trace(
-        &component_log_sizes,
-        interaction_generator,
-        &mut tree_builder,
-        &interaction_elements,
-        twiddles,
-    );
+    let interaction_span = tracing::info_span!("Circuit interaction").entered();
+    let interaction_claim = if B::INTERACTION_TRACE {
+        drop(interaction_generator);
+        let made;
+        let preprocessed_evaluations = match preprocessed_evaluations {
+            Some(evaluations) => evaluations,
+            None => {
+                made = preprocessed_trace.get_trace::<B>();
+                &made
+            }
+        };
+        write_backend_interaction_trace(
+            &component_log_sizes,
+            &preprocessed_trace.ids(),
+            preprocessed_evaluations,
+            trace_evaluations,
+            &mut tree_builder,
+            &interaction_elements,
+            twiddles,
+        )
+    } else {
+        write_interaction_trace(
+            &component_log_sizes,
+            interaction_generator,
+            &mut tree_builder,
+            &interaction_elements,
+            twiddles,
+        )
+    };
+    drop(interaction_span);
 
     // Validate lookup argument.
     assert_eq!(lookup_sum(&claim, &interaction_claim, &interaction_elements), QM31::zero());

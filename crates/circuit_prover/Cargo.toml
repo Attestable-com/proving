@@ -24,6 +24,7 @@ circuit-verifier.workspace = true
 circuit-common = { workspace = true, features = ["prover"] }
 circuits-stark-verifier.workspace = true
 rand.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 expect-test.workspace = true

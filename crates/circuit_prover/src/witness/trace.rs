@@ -15,15 +15,15 @@ use stwo::core::channel::MerkleChannel;
 use stwo::core::fields::m31::BaseField;
 use stwo::core::fields::qm31::{QM31, SecureField};
 use stwo::prover::TreeBuilder;
-use stwo::prover::backend::BackendForChannel;
 use stwo::prover::backend::simd::SimdBackend;
+use stwo::prover::backend::{BackendForChannel, Col};
 use stwo::prover::poly::BitReversedOrder;
 use stwo::prover::poly::circle::{CircleCoefficients, CircleEvaluation};
 use stwo::prover::poly::twiddles::TwiddleTree;
 use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 use stwo_constraint_framework::{FrameworkComponent, FrameworkEval};
 
-use crate::backend::CircuitBackend;
+use crate::backend::{CircuitBackend, XorMultiplicities};
 use crate::circuit_air::circuit_components::{ComponentVisitor, visit_components};
 use crate::witness::components::{
     blake_g_gate, eq, m_31_to_u_32, qm31_ops, range_check_16, triple_xor, verify_bitwise_xor_4,
@@ -34,19 +34,27 @@ pub struct TraceGenerator {
     pub qm31_ops_trace_generator: Qm31OpsTraceGenerator,
 }
 
+/// Every component's base trace, interpolated into `tree_builder`. The backend makes `eq`'s,
+/// `qm31_ops`'s and `blake_g_gate`'s when [`CircuitBackend::WITNESS`], from the context values
+/// and `preprocessed_evaluations` (the preprocessed trace's evaluations on the backend, in the
+/// order of its ids; otherwise not read), and the host the rest.
+#[allow(clippy::too_many_arguments)]
 pub fn write_trace<MC: MerkleChannel, B: CircuitBackend + BackendForChannel<MC>>(
     context_values: &[QM31],
     preprocessed_trace: Arc<PreProcessedTrace>,
+    preprocessed_evaluations: &[CircleEvaluation<B, BaseField, BitReversedOrder>],
     n_outputs: usize,
     tree_builder: &mut TreeBuilder<'_, '_, B, MC>,
     trace_generator: &TraceGenerator,
     twiddles: &TwiddleTree<B>,
 ) -> (CircuitClaim, PerComponent<u32>, CircuitInteractionClaimGenerator, TraceEvaluations<B>) {
+    const { assert!(!B::WITNESS || B::INTERACTION_TRACE, "a backend witness has no lookup data") };
     let preprocessed_trace_ref = preprocessed_trace.as_ref();
 
-    // Parent scope: eq/qm31_ops traces run as spawns alongside everything else.
-    let mut eq_result = MaybeUninit::uninit();
-    let mut qm31_ops_result = MaybeUninit::uninit();
+    // Parent scope: eq/qm31_ops traces run as spawns alongside everything else (on the host).
+    let mut eq_result = None;
+    let mut qm31_ops_result = None;
+    let mut backend_result: Option<BackendWitness<B>> = None;
     let mut verify_bitwise_xor_8_state = MaybeUninit::uninit();
     let mut verify_bitwise_xor_12_state = MaybeUninit::uninit();
     let mut verify_bitwise_xor_4_state = MaybeUninit::uninit();
@@ -62,32 +70,34 @@ pub fn write_trace<MC: MerkleChannel, B: CircuitBackend + BackendForChannel<MC>>
     let mut triple_xor_trace_data = MaybeUninit::uninit();
     let mut triple_xor_claim_icg = MaybeUninit::uninit();
     let mut triple_xor_polys_result = MaybeUninit::uninit();
-    let mut blake_g_gate_trace_data = MaybeUninit::uninit();
-    let mut blake_g_gate_claim_icg = MaybeUninit::uninit();
-    let mut blake_g_gate_polys_result = MaybeUninit::uninit();
+    let mut blake_g_gate_trace_data = None;
+    let mut blake_g_gate_claim_icg = None;
+    let mut blake_g_gate_polys_result = None;
     let mut m_31_to_u_32_trace_data = MaybeUninit::uninit();
     let mut m_31_to_u_32_claim_icg = MaybeUninit::uninit();
     let mut m_31_to_u_32_polys_result = MaybeUninit::uninit();
     scope(|s| {
         // Eq and qm31_ops traces run for the full duration of the parent scope.
-        s.spawn(|_| {
-            let (trace, log_size, lookup_data) =
-                tracing::info_span!("Witness qm31_ops").in_scope(|| {
-                    qm31_ops::write_trace(
-                        context_values,
-                        preprocessed_trace_ref,
-                        &trace_generator.qm31_ops_trace_generator,
-                    )
-                });
-            let polys = interpolated::<B>(trace.to_evals(), twiddles);
-            qm31_ops_result.write((polys, log_size, lookup_data));
-        });
-        s.spawn(|_| {
-            let (trace, log_size, lookup_data) =
-                eq::write_trace(context_values, preprocessed_trace_ref);
-            let polys = interpolated::<B>(trace.to_evals(), twiddles);
-            eq_result.write((polys, log_size, lookup_data));
-        });
+        if !B::WITNESS {
+            s.spawn(|_| {
+                let (trace, log_size, lookup_data) = tracing::info_span!("Witness qm31_ops")
+                    .in_scope(|| {
+                        qm31_ops::write_trace(
+                            context_values,
+                            preprocessed_trace_ref,
+                            &trace_generator.qm31_ops_trace_generator,
+                        )
+                    });
+                let polys = interpolated::<B>(trace.to_evals(), None, twiddles);
+                qm31_ops_result = Some((polys, log_size, Some(lookup_data)));
+            });
+            s.spawn(|_| {
+                let (trace, log_size, lookup_data) =
+                    eq::write_trace(context_values, preprocessed_trace_ref);
+                let polys = interpolated::<B>(trace.to_evals(), None, twiddles);
+                eq_result = Some((polys, log_size, Some(lookup_data)));
+            });
+        }
 
         // Initialize claim generators in a subscope.
         scope(|s| {
@@ -155,82 +165,121 @@ pub fn write_trace<MC: MerkleChannel, B: CircuitBackend + BackendForChannel<MC>>
                 m_31_to_u_32_trace_data.write(trace);
                 m_31_to_u_32_claim_icg.write((claim, icg));
             });
-            s.spawn(|_| {
-                let (trace, claim, icg) =
-                    tracing::info_span!("Witness blake_g_gate").in_scope(|| {
-                        blake_g_gate::write_trace(
-                            context_values,
-                            preprocessed_trace_ref,
-                            &verify_bitwise_xor_8_state,
-                            &verify_bitwise_xor_12_state,
-                            &verify_bitwise_xor_4_state,
-                            &verify_bitwise_xor_9_state,
-                            &verify_bitwise_xor_7_state,
-                        )
-                    });
-                blake_g_gate_trace_data.write(trace);
-                blake_g_gate_claim_icg.write((claim, icg));
-            });
+            if B::WITNESS {
+                // eq, qm31_ops and blake_g_gate on the backend; blake_g_gate's multiplicities
+                // in the xor tables are added to the tables' traces below.
+                s.spawn(|_| {
+                    backend_result = Some(backend_witness::<B>(
+                        context_values,
+                        &preprocessed_trace_ref.ids(),
+                        preprocessed_evaluations,
+                        trace_generator.qm31_ops_trace_generator.first_permutation_row,
+                        twiddles,
+                    ));
+                });
+            } else {
+                s.spawn(|_| {
+                    let (trace, claim, icg) =
+                        tracing::info_span!("Witness blake_g_gate").in_scope(|| {
+                            blake_g_gate::write_trace(
+                                context_values,
+                                preprocessed_trace_ref,
+                                &verify_bitwise_xor_8_state,
+                                &verify_bitwise_xor_12_state,
+                                &verify_bitwise_xor_4_state,
+                                &verify_bitwise_xor_9_state,
+                                &verify_bitwise_xor_7_state,
+                            )
+                        });
+                    blake_g_gate_trace_data = Some(trace);
+                    blake_g_gate_claim_icg = Some((claim.log_size, Some(icg)));
+                });
+            }
         });
+        let (xor_8_counts, xor_12_counts, xor_4_counts, xor_7_counts, xor_9_counts) =
+            match backend_result.as_mut().and_then(|w| w.xor.take()) {
+                Some(XorMultiplicities { xor_8, xor_12, xor_4, xor_7, xor_9 }) => {
+                    (Some(xor_8), Some(xor_12), Some(xor_4), Some(xor_7), Some(xor_9))
+                }
+                None => (None, None, None, None, None),
+            };
 
         // SAFETY: The subscope above guarantees triple_xor, m_31_to_u_32, and blake_g_gate have
         // finished mutating xor/range-check states. Interpolations and xor/range-check
         // write_trace calls can now run in parallel.
         s.spawn(|_| {
             let trace = unsafe { triple_xor_trace_data.assume_init() };
-            triple_xor_polys_result.write(interpolated::<B>(trace.to_evals(), twiddles));
+            triple_xor_polys_result.write(interpolated::<B>(trace.to_evals(), None, twiddles));
         });
         s.spawn(|_| {
             let trace = unsafe { m_31_to_u_32_trace_data.assume_init() };
-            m_31_to_u_32_polys_result.write(interpolated::<B>(trace.to_evals(), twiddles));
+            m_31_to_u_32_polys_result.write(interpolated::<B>(trace.to_evals(), None, twiddles));
         });
-        s.spawn(|_| {
-            let trace = unsafe { blake_g_gate_trace_data.assume_init() };
-            blake_g_gate_polys_result.write(interpolated::<B>(trace.to_evals(), twiddles));
-        });
+        if let Some(trace) = blake_g_gate_trace_data.take() {
+            s.spawn(|_| {
+                blake_g_gate_polys_result =
+                    Some(interpolated::<B>(trace.to_evals(), None, twiddles));
+            });
+        }
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_8_state.write_trace();
-            let polys = interpolated::<B>(trace.to_evals(), twiddles);
+            let polys = interpolated::<B>(trace.to_evals(), xor_8_counts, twiddles);
             verify_bitwise_xor_8_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_12_state.write_trace();
             // verify_bitwise_xor_12 returns Vec<CircleEvaluation> directly, not ComponentTrace.
-            let polys = interpolated::<B>(trace, twiddles);
+            let polys = interpolated::<B>(trace, xor_12_counts, twiddles);
             verify_bitwise_xor_12_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_4_state.write_trace();
-            let polys = interpolated::<B>(trace.to_evals(), twiddles);
+            let polys = interpolated::<B>(trace.to_evals(), xor_4_counts, twiddles);
             verify_bitwise_xor_4_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_7_state.write_trace();
-            let polys = interpolated::<B>(trace.to_evals(), twiddles);
+            let polys = interpolated::<B>(trace.to_evals(), xor_7_counts, twiddles);
             verify_bitwise_xor_7_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_9_state.write_trace();
-            let polys = interpolated::<B>(trace.to_evals(), twiddles);
+            let polys = interpolated::<B>(trace.to_evals(), xor_9_counts, twiddles);
             verify_bitwise_xor_9_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = range_check_16_state.write_trace();
-            let polys = interpolated::<B>(trace.to_evals(), twiddles);
+            let polys = interpolated::<B>(trace.to_evals(), None, twiddles);
             range_check_16_result.write((polys, interaction_claim_gen));
         });
     });
 
-    // SAFETY: All MaybeUninit values were initialized by the scope above.
+    // eq's, qm31_ops's and blake_g_gate's from the backend or the host.
     let (
         (eq_polys, eq_log_size, eq_lookup_data),
         (qm31_ops_polys, qm31_ops_log_size, qm31_ops_lookup_data),
+        blake_g_gate_polys,
+        (blake_g_gate_log_size, blake_g_gate_interaction_claim_gen),
+    ) = match backend_result {
+        Some(BackendWitness { eq, qm31_ops, blake_g_gate, xor: _ }) => (
+            (eq.1, eq.0, None),
+            (qm31_ops.1, qm31_ops.0, None),
+            blake_g_gate.1,
+            (blake_g_gate.0, None),
+        ),
+        None => (
+            eq_result.expect("the host's eq trace"),
+            qm31_ops_result.expect("the host's qm31_ops trace"),
+            blake_g_gate_polys_result.expect("the host's blake_g_gate trace"),
+            blake_g_gate_claim_icg.expect("the host's blake_g_gate claim"),
+        ),
+    };
+    // SAFETY: All MaybeUninit values were initialized by the scope above.
+    let (
         triple_xor_polys,
         (triple_xor_claim, triple_xor_interaction_claim_gen),
         m_31_to_u_32_polys,
         (m_31_to_u_32_claim, m_31_to_u_32_interaction_claim_gen),
-        blake_g_gate_polys,
-        (blake_g_gate_claim, blake_g_gate_interaction_claim_gen),
         (verify_bitwise_xor_8_polys, verify_bitwise_xor_8_interaction_claim_gen),
         (verify_bitwise_xor_12_polys, verify_bitwise_xor_12_interaction_claim_gen),
         (verify_bitwise_xor_4_polys, verify_bitwise_xor_4_interaction_claim_gen),
@@ -239,14 +288,10 @@ pub fn write_trace<MC: MerkleChannel, B: CircuitBackend + BackendForChannel<MC>>
         (range_check_16_polys, range_check_16_interaction_claim_gen),
     ) = unsafe {
         (
-            eq_result.assume_init(),
-            qm31_ops_result.assume_init(),
             triple_xor_polys_result.assume_init(),
             triple_xor_claim_icg.assume_init(),
             m_31_to_u_32_polys_result.assume_init(),
             m_31_to_u_32_claim_icg.assume_init(),
-            blake_g_gate_polys_result.assume_init(),
-            blake_g_gate_claim_icg.assume_init(),
             verify_bitwise_xor_8_result.assume_init(),
             verify_bitwise_xor_12_result.assume_init(),
             verify_bitwise_xor_4_result.assume_init(),
@@ -261,7 +306,7 @@ pub fn write_trace<MC: MerkleChannel, B: CircuitBackend + BackendForChannel<MC>>
         qm31_ops: qm31_ops_log_size,
         triple_xor: triple_xor_claim.log_size,
         m_31_to_u_32: m_31_to_u_32_claim.log_size,
-        blake_g_gate: blake_g_gate_claim.log_size,
+        blake_g_gate: blake_g_gate_log_size,
         verify_bitwise_xor_8: crate::circuit_air::components::verify_bitwise_xor_8::LOG_SIZE,
         verify_bitwise_xor_12: crate::circuit_air::components::verify_bitwise_xor_12::LOG_SIZE,
         verify_bitwise_xor_4: crate::circuit_air::components::verify_bitwise_xor_4::LOG_SIZE,
@@ -321,24 +366,113 @@ pub type TraceEvaluations<B> = Vec<Evaluations<B>>;
 /// A component's columns as evaluations of the backend.
 pub type Evaluations<B> = Vec<CircleEvaluation<B, BaseField, BitReversedOrder>>;
 
-/// A component's base trace evaluations as the backend's, interpolated; the evaluations kept
-/// when the backend makes the interaction traces.
+/// A component's base trace, interpolated, and its evaluations kept when the backend makes the
+/// interaction traces.
+type Polys<B> = (Vec<CircleCoefficients<B>>, Evaluations<B>);
+
+/// A component's base trace evaluations as the backend's, `counts` added to its columns
+/// ([`CircuitBackend::add_multiplicities`]: `blake_g_gate`'s multiplicities in an xor table
+/// made by the backend), interpolated.
 fn interpolated<B: CircuitBackend>(
     evaluations: Vec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
+    counts: Option<Vec<Col<B, BaseField>>>,
     twiddles: &TwiddleTree<B>,
-) -> (Vec<CircleCoefficients<B>>, Evaluations<B>) {
+) -> Polys<B> {
     let _span = tracing::info_span!("Upload and interpolate").entered();
-    let evaluations = B::evaluations(evaluations);
+    let mut evaluations = B::evaluations(evaluations);
+    if let Some(counts) = counts {
+        B::add_multiplicities(&mut evaluations, counts);
+    }
+    interpolated_on(evaluations, twiddles)
+}
+
+/// The backend's evaluations interpolated, and kept when the backend makes the interaction
+/// traces.
+fn interpolated_on<B: CircuitBackend>(
+    evaluations: Evaluations<B>,
+    twiddles: &TwiddleTree<B>,
+) -> Polys<B> {
     let kept = if B::INTERACTION_TRACE { evaluations.clone() } else { Vec::new() };
     (B::interpolate_columns(evaluations, twiddles), kept)
 }
 
+/// The base traces the backend makes ([`CircuitBackend::WITNESS`]), each with its log size,
+/// and `blake_g_gate`'s multiplicities in the xor tables (taken by the tables' traces).
+struct BackendWitness<B: CircuitBackend> {
+    eq: (u32, Polys<B>),
+    qm31_ops: (u32, Polys<B>),
+    blake_g_gate: (u32, Polys<B>),
+    xor: Option<XorMultiplicities<B>>,
+}
+
+/// `eq`'s, `qm31_ops`'s and `blake_g_gate`'s base traces made by the backend from the context
+/// values and the preprocessed trace's evaluations (`ids` in their order), interpolated.
+fn backend_witness<B: CircuitBackend>(
+    context_values: &[QM31],
+    ids: &[PreProcessedColumnId],
+    preprocessed_evaluations: &[CircleEvaluation<B, BaseField, BitReversedOrder>],
+    first_permutation_row: usize,
+    twiddles: &TwiddleTree<B>,
+) -> BackendWitness<B> {
+    assert_eq!(ids.len(), preprocessed_evaluations.len(), "an evaluation per preprocessed column");
+    let column = |id: &str| {
+        let index = ids
+            .iter()
+            .position(|c| c.id == id)
+            .unwrap_or_else(|| panic!("Missing preprocessed column {id}"));
+        &preprocessed_evaluations[index]
+    };
+    let context =
+        tracing::info_span!("Upload context values").in_scope(|| B::context(context_values));
+    let eq = tracing::info_span!("Witness eq")
+        .in_scope(|| B::eq_trace(&context, column("eq_in0_address")));
+    let qm31_ops = tracing::info_span!("Witness qm31_ops").in_scope(|| {
+        B::qm31_ops_trace(
+            &context,
+            ["qm31_ops_in0_address", "qm31_ops_in1_address", "qm31_ops_out_address"].map(column),
+            first_permutation_row,
+        )
+    });
+    let (blake_g_gate, xor) = tracing::info_span!("Witness blake_g_gate").in_scope(|| {
+        B::blake_g_gate_trace(
+            &context,
+            [
+                "blake_g_gate_input_addr_a",
+                "blake_g_gate_input_addr_b",
+                "blake_g_gate_input_addr_c",
+                "blake_g_gate_input_addr_d",
+                "blake_g_gate_input_addr_f0",
+                "blake_g_gate_input_addr_f1",
+                "blake_g_gate_output_addr_a",
+                "blake_g_gate_output_addr_b",
+                "blake_g_gate_output_addr_c",
+                "blake_g_gate_output_addr_d",
+            ]
+            .map(column),
+        )
+    });
+    drop(context);
+    let _span = tracing::info_span!("Interpolate").entered();
+    let with_log_size = |evaluations: Evaluations<B>| {
+        (evaluations[0].domain.log_size(), interpolated_on(evaluations, twiddles))
+    };
+    BackendWitness {
+        eq: with_log_size(eq),
+        qm31_ops: with_log_size(qm31_ops),
+        blake_g_gate: with_log_size(blake_g_gate),
+        xor: Some(xor),
+    }
+}
+
+/// The host's lookup data of every component, for [`write_interaction_trace`]; `eq`'s,
+/// `qm31_ops`'s and `blake_g_gate`'s are not made when the backend makes their traces
+/// ([`CircuitBackend::WITNESS`]).
 pub struct CircuitInteractionClaimGenerator {
-    pub eq_lookup_data: eq::LookupData,
-    pub qm31_ops_lookup_data: qm31_ops::LookupData,
+    pub eq_lookup_data: Option<eq::LookupData>,
+    pub qm31_ops_lookup_data: Option<qm31_ops::LookupData>,
     pub triple_xor: triple_xor::InteractionClaimGenerator,
     pub m_31_to_u_32: m_31_to_u_32::InteractionClaimGenerator,
-    pub blake_g_gate: blake_g_gate::InteractionClaimGenerator,
+    pub blake_g_gate: Option<blake_g_gate::InteractionClaimGenerator>,
     pub verify_bitwise_xor_8: verify_bitwise_xor_8::InteractionClaimGenerator,
     pub verify_bitwise_xor_12: verify_bitwise_xor_12::InteractionClaimGenerator,
     pub verify_bitwise_xor_4: verify_bitwise_xor_4::InteractionClaimGenerator,
@@ -382,7 +516,7 @@ pub fn write_interaction_trace<MC: MerkleChannel, B: CircuitBackend + BackendFor
         s.spawn(|_| {
             let (trace, claimed_sum) = eq::write_interaction_trace(
                 eq_log_size,
-                eq_lookup_data,
+                eq_lookup_data.expect("the host's eq lookup data"),
                 &interaction_elements.common_lookup_elements,
             );
             all_polys.eq = B::interpolate_columns(B::evaluations(trace), twiddles);
@@ -391,7 +525,7 @@ pub fn write_interaction_trace<MC: MerkleChannel, B: CircuitBackend + BackendFor
         s.spawn(|_| {
             let (trace, claimed_sum) = qm31_ops::write_interaction_trace(
                 qm31_ops_log_size,
-                qm31_ops_lookup_data,
+                qm31_ops_lookup_data.expect("the host's qm31_ops lookup data"),
                 &interaction_elements.common_lookup_elements,
             );
             all_polys.qm31_ops = B::interpolate_columns(B::evaluations(trace), twiddles);
@@ -410,8 +544,9 @@ pub fn write_interaction_trace<MC: MerkleChannel, B: CircuitBackend + BackendFor
             claimed_sums.m_31_to_u_32 = claim.claimed_sum;
         });
         s.spawn(|_| {
-            let (trace, claim) =
-                blake_g_gate.write_interaction_trace(&interaction_elements.common_lookup_elements);
+            let (trace, claim) = blake_g_gate
+                .expect("the host's blake_g_gate lookup data")
+                .write_interaction_trace(&interaction_elements.common_lookup_elements);
             all_polys.blake_g_gate = B::interpolate_columns(B::evaluations(trace), twiddles);
             claimed_sums.blake_g_gate = claim.claimed_sum;
         });

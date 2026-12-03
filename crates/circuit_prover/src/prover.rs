@@ -389,12 +389,24 @@ where
     // Preprocessed trace.
     commitment_scheme.commit_tree(preprocessed_tree, channel);
 
+    // The preprocessed trace's evaluations on the backend, when it makes the interaction traces.
+    let made;
+    let preprocessed_evaluations = match preprocessed_evaluations {
+        Some(evaluations) => evaluations,
+        None if B::INTERACTION_TRACE => {
+            made = preprocessed_trace.get_trace::<B>();
+            &made
+        }
+        None => &[],
+    };
+
     // Base trace.
     let mut tree_builder = commitment_scheme.tree_builder();
     let witness_span = tracing::info_span!("Circuit witness").entered();
     let (claim, component_log_sizes, interaction_generator, trace_evaluations) = write_trace(
         values,
         preprocessed_trace.clone(),
+        preprocessed_evaluations,
         *n_outputs,
         &mut tree_builder,
         &trace_generator,
@@ -421,14 +433,6 @@ where
     let interaction_span = tracing::info_span!("Circuit interaction").entered();
     let interaction_claim = if B::INTERACTION_TRACE {
         drop(interaction_generator);
-        let made;
-        let preprocessed_evaluations = match preprocessed_evaluations {
-            Some(evaluations) => evaluations,
-            None => {
-                made = preprocessed_trace.get_trace::<B>();
-                &made
-            }
-        };
         write_backend_interaction_trace(
             &component_log_sizes,
             &preprocessed_trace.ids(),

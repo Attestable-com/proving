@@ -17,6 +17,11 @@ use stwo_constraint_framework::{FrameworkComponent, FrameworkEval};
 
 /// A backend the circuit prover runs on.
 pub trait CircuitBackend: Backend + 'static {
+    /// Whether the commitments keep the polynomials' coefficients beside their evaluations, the
+    /// out-of-domain values then evaluated from the coefficients rather than by barycentric
+    /// evaluation; the values are the same either way.
+    const STORE_COEFFICIENTS: bool;
+
     /// Host (SIMD) evaluations as this backend's, in the same order.
     fn evaluations(
         evaluations: Vec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
@@ -30,6 +35,8 @@ pub trait CircuitBackend: Backend + 'static {
 }
 
 impl CircuitBackend for SimdBackend {
+    const STORE_COEFFICIENTS: bool = true;
+
     fn evaluations(
         evaluations: Vec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
     ) -> Vec<CircleEvaluation<Self, BaseField, BitReversedOrder>> {

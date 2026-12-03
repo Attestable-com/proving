@@ -156,7 +156,7 @@ where
     let preprocessed_trace = preprocessed_circuit.preprocessed_trace.get_trace::<B>();
     let preprocessed_trace_polys = B::interpolate_columns(preprocessed_trace, &twiddles);
 
-    let store_polynomials_coefficients = true;
+    let store_polynomials_coefficients = B::STORE_COEFFICIENTS;
     let preprocessed_tree = CommitmentTreeProver::<B, MC>::new(
         preprocessed_trace_polys,
         pcs_config.fri_config.log_blowup_factor,
@@ -304,7 +304,9 @@ where
     let mut commitment_scheme =
         CommitmentSchemeProver::<B, MC>::with_memory_pool(pcs_config, twiddles, base_column_pool);
 
-    commitment_scheme.set_store_polynomials_coefficients();
+    if B::STORE_COEFFICIENTS {
+        commitment_scheme.set_store_polynomials_coefficients();
+    }
 
     // Grab the preprocessed root for the circuit hash before it is consumed by `commit_tree` below.
     let preprocessed_root = preprocessed_tree.commitment.root();

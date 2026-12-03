@@ -6,6 +6,7 @@
 //! ([`CircuitBackend::component_prover`]), FRI and the decommitments. Every operation is exact
 //! field arithmetic under the same channel, so a proof is the same on every backend.
 
+use circuit_verifier::relations::CommonLookupElements;
 use stwo::core::fields::m31::BaseField;
 use stwo::prover::ComponentProver;
 use stwo::prover::backend::Backend;
@@ -21,9 +22,10 @@ pub trait CircuitBackend: Backend + 'static {
         evaluations: Vec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
     ) -> Vec<CircleEvaluation<Self, BaseField, BitReversedOrder>>;
 
-    /// A circuit component as this backend's prover.
+    /// A circuit component, whose lookups are into `relation`, as this backend's prover.
     fn component_prover<E: FrameworkEval + Sync + 'static>(
         component: FrameworkComponent<E>,
+        relation: &CommonLookupElements,
     ) -> Box<dyn ComponentProver<Self>>;
 }
 
@@ -36,6 +38,7 @@ impl CircuitBackend for SimdBackend {
 
     fn component_prover<E: FrameworkEval + Sync + 'static>(
         component: FrameworkComponent<E>,
+        _relation: &CommonLookupElements,
     ) -> Box<dyn ComponentProver<Self>> {
         Box::new(component)
     }

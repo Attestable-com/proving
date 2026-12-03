@@ -62,111 +62,144 @@ impl<B: CircuitBackend> CircuitComponents<B> {
             >,
         > {
             eq: Box::new(|tsp, log_size, claimed_sum| {
-                B::component_prover(eq::Component::new(
-                    tsp,
-                    eq::Eval { log_size, common_lookup_elements: lookup_elements.clone() },
-                    claimed_sum,
-                ))
+                B::component_prover(
+                    eq::Component::new(
+                        tsp,
+                        eq::Eval { log_size, common_lookup_elements: lookup_elements.clone() },
+                        claimed_sum,
+                    ),
+                    lookup_elements,
+                )
             }),
             qm31_ops: Box::new(|tsp, log_size, claimed_sum| {
-                B::component_prover(qm_31_ops::Component::new(
-                    tsp,
-                    qm_31_ops::Eval {
-                        claim: qm_31_ops::Claim { log_size },
-                        common_lookup_elements: lookup_elements.clone(),
-                    },
-                    claimed_sum,
-                ))
+                B::component_prover(
+                    qm_31_ops::Component::new(
+                        tsp,
+                        qm_31_ops::Eval {
+                            claim: qm_31_ops::Claim { log_size },
+                            common_lookup_elements: lookup_elements.clone(),
+                        },
+                        claimed_sum,
+                    ),
+                    lookup_elements,
+                )
             }),
             triple_xor: Box::new(|tsp, log_size, claimed_sum| {
-                B::component_prover(triple_xor::Component::new(
-                    tsp,
-                    triple_xor::Eval {
-                        claim: triple_xor::Claim { log_size },
-                        common_lookup_elements: lookup_elements.clone(),
-                    },
-                    claimed_sum,
-                ))
+                B::component_prover(
+                    triple_xor::Component::new(
+                        tsp,
+                        triple_xor::Eval {
+                            claim: triple_xor::Claim { log_size },
+                            common_lookup_elements: lookup_elements.clone(),
+                        },
+                        claimed_sum,
+                    ),
+                    lookup_elements,
+                )
             }),
             m_31_to_u_32: Box::new(|tsp, log_size, claimed_sum| {
-                B::component_prover(m_31_to_u_32::Component::new(
-                    tsp,
-                    m_31_to_u_32::Eval {
-                        claim: m_31_to_u_32::Claim { log_size },
-                        common_lookup_elements: lookup_elements.clone(),
-                    },
-                    claimed_sum,
-                ))
+                B::component_prover(
+                    m_31_to_u_32::Component::new(
+                        tsp,
+                        m_31_to_u_32::Eval {
+                            claim: m_31_to_u_32::Claim { log_size },
+                            common_lookup_elements: lookup_elements.clone(),
+                        },
+                        claimed_sum,
+                    ),
+                    lookup_elements,
+                )
             }),
             blake_g_gate: Box::new(|tsp, log_size, claimed_sum| {
-                B::component_prover(blake_g_gate::Component::new(
-                    tsp,
-                    blake_g_gate::Eval {
-                        claim: blake_g_gate::Claim { log_size },
-                        common_lookup_elements: lookup_elements.clone(),
-                    },
-                    claimed_sum,
-                ))
+                B::component_prover(
+                    blake_g_gate::Component::new(
+                        tsp,
+                        blake_g_gate::Eval {
+                            claim: blake_g_gate::Claim { log_size },
+                            common_lookup_elements: lookup_elements.clone(),
+                        },
+                        claimed_sum,
+                    ),
+                    lookup_elements,
+                )
             }),
             verify_bitwise_xor_8: Box::new(|tsp, _log_size, claimed_sum| {
-                B::component_prover(verify_bitwise_xor_8::Component::new(
-                    tsp,
-                    verify_bitwise_xor_8::Eval {
-                        claim: verify_bitwise_xor_8::Claim {},
-                        common_lookup_elements: lookup_elements.clone(),
-                    },
-                    claimed_sum,
-                ))
+                B::component_prover(
+                    verify_bitwise_xor_8::Component::new(
+                        tsp,
+                        verify_bitwise_xor_8::Eval {
+                            claim: verify_bitwise_xor_8::Claim {},
+                            common_lookup_elements: lookup_elements.clone(),
+                        },
+                        claimed_sum,
+                    ),
+                    lookup_elements,
+                )
             }),
             verify_bitwise_xor_12: Box::new(|tsp, _log_size, claimed_sum| {
-                B::component_prover(verify_bitwise_xor_12::Component::new(
-                    tsp,
-                    verify_bitwise_xor_12::Eval {
-                        claim: verify_bitwise_xor_12::Claim {},
-                        common_lookup_elements: lookup_elements.clone(),
-                    },
-                    claimed_sum,
-                ))
+                B::component_prover(
+                    verify_bitwise_xor_12::Component::new(
+                        tsp,
+                        verify_bitwise_xor_12::Eval {
+                            claim: verify_bitwise_xor_12::Claim {},
+                            common_lookup_elements: lookup_elements.clone(),
+                        },
+                        claimed_sum,
+                    ),
+                    lookup_elements,
+                )
             }),
             verify_bitwise_xor_4: Box::new(|tsp, _log_size, claimed_sum| {
-                B::component_prover(verify_bitwise_xor_4::Component::new(
-                    tsp,
-                    verify_bitwise_xor_4::Eval {
-                        claim: verify_bitwise_xor_4::Claim {},
-                        common_lookup_elements: lookup_elements.clone(),
-                    },
-                    claimed_sum,
-                ))
+                B::component_prover(
+                    verify_bitwise_xor_4::Component::new(
+                        tsp,
+                        verify_bitwise_xor_4::Eval {
+                            claim: verify_bitwise_xor_4::Claim {},
+                            common_lookup_elements: lookup_elements.clone(),
+                        },
+                        claimed_sum,
+                    ),
+                    lookup_elements,
+                )
             }),
             verify_bitwise_xor_7: Box::new(|tsp, _log_size, claimed_sum| {
-                B::component_prover(verify_bitwise_xor_7::Component::new(
-                    tsp,
-                    verify_bitwise_xor_7::Eval {
-                        claim: verify_bitwise_xor_7::Claim {},
-                        common_lookup_elements: lookup_elements.clone(),
-                    },
-                    claimed_sum,
-                ))
+                B::component_prover(
+                    verify_bitwise_xor_7::Component::new(
+                        tsp,
+                        verify_bitwise_xor_7::Eval {
+                            claim: verify_bitwise_xor_7::Claim {},
+                            common_lookup_elements: lookup_elements.clone(),
+                        },
+                        claimed_sum,
+                    ),
+                    lookup_elements,
+                )
             }),
             verify_bitwise_xor_9: Box::new(|tsp, _log_size, claimed_sum| {
-                B::component_prover(verify_bitwise_xor_9::Component::new(
-                    tsp,
-                    verify_bitwise_xor_9::Eval {
-                        claim: verify_bitwise_xor_9::Claim {},
-                        common_lookup_elements: lookup_elements.clone(),
-                    },
-                    claimed_sum,
-                ))
+                B::component_prover(
+                    verify_bitwise_xor_9::Component::new(
+                        tsp,
+                        verify_bitwise_xor_9::Eval {
+                            claim: verify_bitwise_xor_9::Claim {},
+                            common_lookup_elements: lookup_elements.clone(),
+                        },
+                        claimed_sum,
+                    ),
+                    lookup_elements,
+                )
             }),
             range_check_16: Box::new(|tsp, _log_size, claimed_sum| {
-                B::component_prover(range_check_16::Component::new(
-                    tsp,
-                    range_check_16::Eval {
-                        claim: range_check_16::Claim {},
-                        common_lookup_elements: lookup_elements.clone(),
-                    },
-                    claimed_sum,
-                ))
+                B::component_prover(
+                    range_check_16::Component::new(
+                        tsp,
+                        range_check_16::Eval {
+                            claim: range_check_16::Claim {},
+                            common_lookup_elements: lookup_elements.clone(),
+                        },
+                        claimed_sum,
+                    ),
+                    lookup_elements,
+                )
             }),
         };
 

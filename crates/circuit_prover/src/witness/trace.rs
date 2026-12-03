@@ -14,10 +14,9 @@ use stwo::core::channel::MerkleChannel;
 use stwo::core::fields::qm31::QM31;
 use stwo::prover::TreeBuilder;
 use stwo::prover::backend::BackendForChannel;
-use stwo::prover::backend::simd::SimdBackend;
-use stwo::prover::poly::circle::PolyOps;
 use stwo::prover::poly::twiddles::TwiddleTree;
 
+use crate::backend::CircuitBackend;
 use crate::witness::components::{
     blake_g_gate, eq, m_31_to_u_32, qm31_ops, range_check_16, triple_xor, verify_bitwise_xor_4,
     verify_bitwise_xor_7, verify_bitwise_xor_8, verify_bitwise_xor_9, verify_bitwise_xor_12,
@@ -27,17 +26,14 @@ pub struct TraceGenerator {
     pub qm31_ops_trace_generator: Qm31OpsTraceGenerator,
 }
 
-pub fn write_trace<MC: MerkleChannel>(
+pub fn write_trace<MC: MerkleChannel, B: CircuitBackend + BackendForChannel<MC>>(
     context_values: &[QM31],
     preprocessed_trace: Arc<PreProcessedTrace>,
     n_outputs: usize,
-    tree_builder: &mut TreeBuilder<'_, '_, SimdBackend, MC>,
+    tree_builder: &mut TreeBuilder<'_, '_, B, MC>,
     trace_generator: &TraceGenerator,
-    twiddles: &TwiddleTree<SimdBackend>,
-) -> (CircuitClaim, PerComponent<u32>, CircuitInteractionClaimGenerator)
-where
-    SimdBackend: BackendForChannel<MC>,
-{
+    twiddles: &TwiddleTree<B>,
+) -> (CircuitClaim, PerComponent<u32>, CircuitInteractionClaimGenerator) {
     let preprocessed_trace_ref = preprocessed_trace.as_ref();
 
     // Parent scope: eq/qm31_ops traces run as spawns alongside everything else.
@@ -72,13 +68,13 @@ where
                 preprocessed_trace_ref,
                 &trace_generator.qm31_ops_trace_generator,
             );
-            let polys = SimdBackend::interpolate_columns(trace.to_evals(), twiddles);
+            let polys = B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles);
             qm31_ops_result.write((polys, log_size, lookup_data));
         });
         s.spawn(|_| {
             let (trace, log_size, lookup_data) =
                 eq::write_trace(context_values, preprocessed_trace_ref);
-            let polys = SimdBackend::interpolate_columns(trace.to_evals(), twiddles);
+            let polys = B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles);
             eq_result.write((polys, log_size, lookup_data));
         });
 
@@ -163,47 +159,47 @@ where
         s.spawn(|_| {
             let trace = unsafe { triple_xor_trace_data.assume_init() };
             triple_xor_polys_result
-                .write(SimdBackend::interpolate_columns(trace.to_evals(), twiddles));
+                .write(B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles));
         });
         s.spawn(|_| {
             let trace = unsafe { m_31_to_u_32_trace_data.assume_init() };
             m_31_to_u_32_polys_result
-                .write(SimdBackend::interpolate_columns(trace.to_evals(), twiddles));
+                .write(B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles));
         });
         s.spawn(|_| {
             let trace = unsafe { blake_g_gate_trace_data.assume_init() };
             blake_g_gate_polys_result
-                .write(SimdBackend::interpolate_columns(trace.to_evals(), twiddles));
+                .write(B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_8_state.write_trace();
-            let polys = SimdBackend::interpolate_columns(trace.to_evals(), twiddles);
+            let polys = B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles);
             verify_bitwise_xor_8_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_12_state.write_trace();
             // verify_bitwise_xor_12 returns Vec<CircleEvaluation> directly, not ComponentTrace.
-            let polys = SimdBackend::interpolate_columns(trace, twiddles);
+            let polys = B::interpolate_columns(B::evaluations(trace), twiddles);
             verify_bitwise_xor_12_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_4_state.write_trace();
-            let polys = SimdBackend::interpolate_columns(trace.to_evals(), twiddles);
+            let polys = B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles);
             verify_bitwise_xor_4_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_7_state.write_trace();
-            let polys = SimdBackend::interpolate_columns(trace.to_evals(), twiddles);
+            let polys = B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles);
             verify_bitwise_xor_7_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = verify_bitwise_xor_9_state.write_trace();
-            let polys = SimdBackend::interpolate_columns(trace.to_evals(), twiddles);
+            let polys = B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles);
             verify_bitwise_xor_9_result.write((polys, interaction_claim_gen));
         });
         s.spawn(|_| {
             let (trace, _claim, interaction_claim_gen) = range_check_16_state.write_trace();
-            let polys = SimdBackend::interpolate_columns(trace.to_evals(), twiddles);
+            let polys = B::interpolate_columns(B::evaluations(trace.to_evals()), twiddles);
             range_check_16_result.write((polys, interaction_claim_gen));
         });
     });
@@ -311,16 +307,13 @@ pub struct CircuitInteractionClaimGenerator {
     pub range_check_16: range_check_16::InteractionClaimGenerator,
 }
 
-pub fn write_interaction_trace<MC: MerkleChannel>(
+pub fn write_interaction_trace<MC: MerkleChannel, B: CircuitBackend + BackendForChannel<MC>>(
     component_log_sizes: &PerComponent<u32>,
     circuit_interaction_claim_generator: CircuitInteractionClaimGenerator,
-    tree_builder: &mut TreeBuilder<'_, '_, SimdBackend, MC>,
+    tree_builder: &mut TreeBuilder<'_, '_, B, MC>,
     interaction_elements: &CircuitInteractionElements,
-    twiddles: &TwiddleTree<SimdBackend>,
-) -> CircuitInteractionClaim
-where
-    SimdBackend: BackendForChannel<MC>,
-{
+    twiddles: &TwiddleTree<B>,
+) -> CircuitInteractionClaim {
     // Extract log sizes before parallel section.
     let eq_log_size = component_log_sizes.eq;
     let qm31_ops_log_size = component_log_sizes.qm31_ops;
@@ -352,7 +345,7 @@ where
                 eq_lookup_data,
                 &interaction_elements.common_lookup_elements,
             );
-            all_polys.eq = SimdBackend::interpolate_columns(trace, twiddles);
+            all_polys.eq = B::interpolate_columns(B::evaluations(trace), twiddles);
             claimed_sums.eq = claimed_sum;
         });
         s.spawn(|_| {
@@ -361,61 +354,66 @@ where
                 qm31_ops_lookup_data,
                 &interaction_elements.common_lookup_elements,
             );
-            all_polys.qm31_ops = SimdBackend::interpolate_columns(trace, twiddles);
+            all_polys.qm31_ops = B::interpolate_columns(B::evaluations(trace), twiddles);
             claimed_sums.qm31_ops = claimed_sum;
         });
         s.spawn(|_| {
             let (trace, claim) =
                 triple_xor.write_interaction_trace(&interaction_elements.common_lookup_elements);
-            all_polys.triple_xor = SimdBackend::interpolate_columns(trace, twiddles);
+            all_polys.triple_xor = B::interpolate_columns(B::evaluations(trace), twiddles);
             claimed_sums.triple_xor = claim.claimed_sum;
         });
         s.spawn(|_| {
             let (trace, claim) =
                 m_31_to_u_32.write_interaction_trace(&interaction_elements.common_lookup_elements);
-            all_polys.m_31_to_u_32 = SimdBackend::interpolate_columns(trace, twiddles);
+            all_polys.m_31_to_u_32 = B::interpolate_columns(B::evaluations(trace), twiddles);
             claimed_sums.m_31_to_u_32 = claim.claimed_sum;
         });
         s.spawn(|_| {
             let (trace, claim) =
                 blake_g_gate.write_interaction_trace(&interaction_elements.common_lookup_elements);
-            all_polys.blake_g_gate = SimdBackend::interpolate_columns(trace, twiddles);
+            all_polys.blake_g_gate = B::interpolate_columns(B::evaluations(trace), twiddles);
             claimed_sums.blake_g_gate = claim.claimed_sum;
         });
         s.spawn(|_| {
             let (trace, claim) = verify_bitwise_xor_8
                 .write_interaction_trace(&interaction_elements.common_lookup_elements);
-            all_polys.verify_bitwise_xor_8 = SimdBackend::interpolate_columns(trace, twiddles);
+            all_polys.verify_bitwise_xor_8 =
+                B::interpolate_columns(B::evaluations(trace), twiddles);
             claimed_sums.verify_bitwise_xor_8 = claim.claimed_sum;
         });
         s.spawn(|_| {
             let (trace, claim) = verify_bitwise_xor_12
                 .write_interaction_trace(&interaction_elements.common_lookup_elements);
-            all_polys.verify_bitwise_xor_12 = SimdBackend::interpolate_columns(trace, twiddles);
+            all_polys.verify_bitwise_xor_12 =
+                B::interpolate_columns(B::evaluations(trace), twiddles);
             claimed_sums.verify_bitwise_xor_12 = claim.claimed_sum;
         });
         s.spawn(|_| {
             let (trace, claim) = verify_bitwise_xor_4
                 .write_interaction_trace(&interaction_elements.common_lookup_elements);
-            all_polys.verify_bitwise_xor_4 = SimdBackend::interpolate_columns(trace, twiddles);
+            all_polys.verify_bitwise_xor_4 =
+                B::interpolate_columns(B::evaluations(trace), twiddles);
             claimed_sums.verify_bitwise_xor_4 = claim.claimed_sum;
         });
         s.spawn(|_| {
             let (trace, claim) = verify_bitwise_xor_7
                 .write_interaction_trace(&interaction_elements.common_lookup_elements);
-            all_polys.verify_bitwise_xor_7 = SimdBackend::interpolate_columns(trace, twiddles);
+            all_polys.verify_bitwise_xor_7 =
+                B::interpolate_columns(B::evaluations(trace), twiddles);
             claimed_sums.verify_bitwise_xor_7 = claim.claimed_sum;
         });
         s.spawn(|_| {
             let (trace, claim) = verify_bitwise_xor_9
                 .write_interaction_trace(&interaction_elements.common_lookup_elements);
-            all_polys.verify_bitwise_xor_9 = SimdBackend::interpolate_columns(trace, twiddles);
+            all_polys.verify_bitwise_xor_9 =
+                B::interpolate_columns(B::evaluations(trace), twiddles);
             claimed_sums.verify_bitwise_xor_9 = claim.claimed_sum;
         });
         s.spawn(|_| {
             let (trace, claim) = range_check_16
                 .write_interaction_trace(&interaction_elements.common_lookup_elements);
-            all_polys.range_check_16 = SimdBackend::interpolate_columns(trace, twiddles);
+            all_polys.range_check_16 = B::interpolate_columns(B::evaluations(trace), twiddles);
             claimed_sums.range_check_16 = claim.claimed_sum;
         });
     });

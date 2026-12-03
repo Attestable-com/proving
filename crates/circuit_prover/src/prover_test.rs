@@ -315,13 +315,14 @@ fn test_prove_and_stark_verify_poseidon252_channel() {
     fibonacci_context.validate_circuit();
 
     let preprocessed_circuit = PreprocessedCircuit::preprocess_circuit(&mut fibonacci_context);
-    let circuit_proof = prove_circuit_assignment_with_channel::<Poseidon252MerkleChannel>(
-        fibonacci_context.values(),
-        &preprocessed_circuit,
-        &BaseColumnPool::<SimdBackend>::new(),
-        default_circuit_pcs_config(preprocessed_circuit.trace_log_size),
-    )
-    .unwrap();
+    let circuit_proof =
+        prove_circuit_assignment_with_channel::<Poseidon252MerkleChannel, SimdBackend>(
+            fibonacci_context.values(),
+            &preprocessed_circuit,
+            &BaseColumnPool::<SimdBackend>::new(),
+            default_circuit_pcs_config(preprocessed_circuit.trace_log_size),
+        )
+        .unwrap();
     stwo_verify::<Poseidon252MerkleChannel>(circuit_proof, &preprocessed_circuit);
 }
 

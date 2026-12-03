@@ -12,18 +12,18 @@ use stwo::core::fields::qm31::QM31;
 use stwo::core::pcs::PcsConfig;
 use stwo::core::poly::circle::CanonicCoset;
 use stwo::core::proof::ExtendedStarkProof;
-use stwo::core::proof_of_work::GrindOps;
 use stwo::core::utils::MaybeOwned;
 use stwo::core::vcs_lifted::blake2_merkle::{Blake2sM31MerkleChannel, Blake2sMerkleHasher};
+use stwo::prover::backend::BackendForChannel;
 pub use stwo::prover::backend::simd::SimdBackend;
 pub use stwo::prover::mempool::BaseColumnPool;
-use stwo::prover::poly::circle::PolyOps;
 use stwo::prover::poly::twiddles::TwiddleTree;
 use stwo::prover::{
     CommitmentSchemeProver, CommitmentTreeProver, ComponentProver, ProvingError, prove_ex,
 };
 use stwo_constraint_framework::PREPROCESSED_TRACE_IDX;
 
+use crate::backend::CircuitBackend;
 use crate::batching_grind::{BatchingGrindMerkleChannel, GrindBits, GrindNonces};
 use crate::circuit_air::circuit_components::CircuitComponents;
 use crate::circuit_hash::compute_circuit_hash;
@@ -35,13 +35,16 @@ const COMPOSITION_POLYNOMIAL_LOG_DEGREE_BOUND: u32 = 1;
 #[path = "prover_test.rs"]
 pub mod test;
 
-pub fn prove_circuit_assignment(
+pub fn prove_circuit_assignment<B>(
     values: &[QM31],
     preprocessed_circuit: &PreprocessedCircuit,
-    base_column_pool: &BaseColumnPool<SimdBackend>,
+    base_column_pool: &BaseColumnPool<B>,
     pcs_config: PcsConfig,
-) -> Result<CircuitProof<Blake2sMerkleHasher>, ProvingError> {
-    prove_circuit_assignment_with_channel::<Blake2sM31MerkleChannel>(
+) -> Result<CircuitProof<Blake2sMerkleHasher>, ProvingError>
+where
+    B: CircuitBackend + BackendForChannel<Blake2sM31MerkleChannel>,
+{
+    prove_circuit_assignment_with_channel::<Blake2sM31MerkleChannel, B>(
         values,
         preprocessed_circuit,
         base_column_pool,
@@ -53,13 +56,16 @@ pub fn prove_circuit_assignment(
 /// values and the batching coefficient of the opened columns ([`crate::batching_grind`]); its
 /// nonce is [`CircuitProof::batching_pow_nonce`]. A verifier checks it with
 /// `ProofConfig::n_batching_pow_bits` set to the same bits.
-pub fn prove_circuit_assignment_with_batching_pow(
+pub fn prove_circuit_assignment_with_batching_pow<B>(
     values: &[QM31],
     preprocessed_circuit: &PreprocessedCircuit,
-    base_column_pool: &BaseColumnPool<SimdBackend>,
+    base_column_pool: &BaseColumnPool<B>,
     pcs_config: PcsConfig,
     batching_pow_bits: u32,
-) -> Result<CircuitProof<Blake2sMerkleHasher>, ProvingError> {
+) -> Result<CircuitProof<Blake2sMerkleHasher>, ProvingError>
+where
+    B: CircuitBackend + BackendForChannel<BatchingGrindMerkleChannel<Blake2sM31MerkleChannel>>,
+{
     prove_circuit_assignment_with_grinds(
         values,
         preprocessed_circuit,
@@ -75,17 +81,21 @@ pub fn prove_circuit_assignment_with_batching_pow(
 /// [`CircuitProof::oods_pow_nonce`], [`CircuitProof::batching_pow_nonce`] and
 /// [`CircuitProof::fold_pow_nonces`]; a verifier checks them with `ProofConfig::n_oods_pow_bits`,
 /// `n_batching_pow_bits` and `n_fold_pow_bits` set to the same bits.
-pub fn prove_circuit_assignment_with_grinds(
+pub fn prove_circuit_assignment_with_grinds<B>(
     values: &[QM31],
     preprocessed_circuit: &PreprocessedCircuit,
-    base_column_pool: &BaseColumnPool<SimdBackend>,
+    base_column_pool: &BaseColumnPool<B>,
     pcs_config: PcsConfig,
     grinds: GrindBits,
-) -> Result<CircuitProof<Blake2sMerkleHasher>, ProvingError> {
+) -> Result<CircuitProof<Blake2sMerkleHasher>, ProvingError>
+where
+    B: CircuitBackend + BackendForChannel<BatchingGrindMerkleChannel<Blake2sM31MerkleChannel>>,
+{
     let (twiddles, preprocessed_tree) = commit_preprocessed::<
         BatchingGrindMerkleChannel<Blake2sM31MerkleChannel>,
+        B,
     >(preprocessed_circuit, base_column_pool, pcs_config);
-    prove_circuit_with_precompute_and_grinds::<Blake2sM31MerkleChannel>(
+    prove_circuit_with_precompute_and_grinds::<Blake2sM31MerkleChannel, B>(
         base_column_pool,
         &twiddles,
         preprocessed_circuit,
@@ -96,19 +106,19 @@ pub fn prove_circuit_assignment_with_grinds(
     )
 }
 
-pub fn prove_circuit_assignment_with_channel<MC>(
+pub fn prove_circuit_assignment_with_channel<MC, B>(
     values: &[QM31],
     preprocessed_circuit: &PreprocessedCircuit,
-    base_column_pool: &BaseColumnPool<SimdBackend>,
+    base_column_pool: &BaseColumnPool<B>,
     pcs_config: PcsConfig,
 ) -> Result<CircuitProof<MC::H>, ProvingError>
 where
     MC: MerkleChannel,
-    SimdBackend: stwo::prover::backend::BackendForChannel<MC>,
+    B: CircuitBackend + BackendForChannel<MC>,
 {
     let (twiddles, preprocessed_tree) =
-        commit_preprocessed::<MC>(preprocessed_circuit, base_column_pool, pcs_config);
-    prove_circuit_with_precompute::<MC>(
+        commit_preprocessed::<MC, B>(preprocessed_circuit, base_column_pool, pcs_config);
+    prove_circuit_with_precompute::<MC, B>(
         base_column_pool,
         &twiddles,
         preprocessed_circuit,
@@ -119,19 +129,19 @@ where
 }
 
 /// The twiddles and the committed preprocessed tree of `preprocessed_circuit`.
-fn commit_preprocessed<MC>(
+fn commit_preprocessed<MC, B>(
     preprocessed_circuit: &PreprocessedCircuit,
-    base_column_pool: &BaseColumnPool<SimdBackend>,
+    base_column_pool: &BaseColumnPool<B>,
     pcs_config: PcsConfig,
-) -> (TwiddleTree<SimdBackend>, CommitmentTreeProver<SimdBackend, MC>)
+) -> (TwiddleTree<B>, CommitmentTreeProver<B, MC>)
 where
     MC: MerkleChannel,
-    SimdBackend: stwo::prover::backend::BackendForChannel<MC>,
+    B: CircuitBackend + BackendForChannel<MC>,
 {
     // Precompute twiddles.
     // Account for blowup factor and for composition polynomial calculation (taking the max since
     // the composition polynomial is split prior to LDE).
-    let twiddles = SimdBackend::precompute_twiddles(
+    let twiddles = B::precompute_twiddles(
         CanonicCoset::new(
             preprocessed_circuit.trace_log_size
                 + std::cmp::max(
@@ -143,11 +153,11 @@ where
         .half_coset,
     );
 
-    let preprocessed_trace = preprocessed_circuit.preprocessed_trace.get_trace::<SimdBackend>();
-    let preprocessed_trace_polys = SimdBackend::interpolate_columns(preprocessed_trace, &twiddles);
+    let preprocessed_trace = preprocessed_circuit.preprocessed_trace.get_trace::<B>();
+    let preprocessed_trace_polys = B::interpolate_columns(preprocessed_trace, &twiddles);
 
     let store_polynomials_coefficients = true;
-    let preprocessed_tree = CommitmentTreeProver::<SimdBackend, MC>::new(
+    let preprocessed_tree = CommitmentTreeProver::<B, MC>::new(
         preprocessed_trace_polys,
         pcs_config.fri_config.log_blowup_factor,
         &twiddles,
@@ -158,19 +168,19 @@ where
     (twiddles, preprocessed_tree)
 }
 
-pub fn prove_circuit_with_precompute<'a, MC>(
-    base_column_pool: &BaseColumnPool<SimdBackend>,
-    twiddles: &TwiddleTree<SimdBackend>,
+pub fn prove_circuit_with_precompute<'a, MC, B>(
+    base_column_pool: &BaseColumnPool<B>,
+    twiddles: &TwiddleTree<B>,
     preprocessed_circuit: &PreprocessedCircuit,
-    preprocessed_tree: MaybeOwned<'a, CommitmentTreeProver<SimdBackend, MC>>,
+    preprocessed_tree: MaybeOwned<'a, CommitmentTreeProver<B, MC>>,
     values: &[QM31],
     pcs_config: PcsConfig,
 ) -> Result<CircuitProof<MC::H>, ProvingError>
 where
     MC: MerkleChannel,
-    SimdBackend: stwo::prover::backend::BackendForChannel<MC>,
+    B: CircuitBackend + BackendForChannel<MC>,
 {
-    prove_circuit_on_channel::<MC>(
+    prove_circuit_on_channel::<MC, B>(
         base_column_pool,
         twiddles,
         preprocessed_circuit,
@@ -179,7 +189,7 @@ where
         pcs_config,
         |components, channel, commitment_scheme| {
             Ok((
-                prove_ex::<SimdBackend, MC>(components, channel, commitment_scheme, true)?,
+                prove_ex::<B, MC>(components, channel, commitment_scheme, true)?,
                 GrindNonces::default(),
             ))
         },
@@ -189,23 +199,21 @@ where
 /// [`prove_circuit_with_precompute`] on `MC`'s channel wrapped in
 /// [`crate::batching_grind::BatchingGrindChannel`], armed for a proof of work of
 /// `batching_pow_bits` before the batching coefficient.
-pub fn prove_circuit_with_precompute_and_batching_pow<'a, MC>(
-    base_column_pool: &BaseColumnPool<SimdBackend>,
-    twiddles: &TwiddleTree<SimdBackend>,
+pub fn prove_circuit_with_precompute_and_batching_pow<'a, MC, B>(
+    base_column_pool: &BaseColumnPool<B>,
+    twiddles: &TwiddleTree<B>,
     preprocessed_circuit: &PreprocessedCircuit,
-    preprocessed_tree: MaybeOwned<
-        'a,
-        CommitmentTreeProver<SimdBackend, BatchingGrindMerkleChannel<MC>>,
-    >,
+    preprocessed_tree: MaybeOwned<'a, CommitmentTreeProver<B, BatchingGrindMerkleChannel<MC>>>,
     values: &[QM31],
     pcs_config: PcsConfig,
     batching_pow_bits: u32,
 ) -> Result<CircuitProof<MC::H>, ProvingError>
 where
     MC: MerkleChannel,
-    SimdBackend: stwo::prover::backend::BackendForChannel<MC>,
+    SimdBackend: BackendForChannel<MC>,
+    B: CircuitBackend + BackendForChannel<BatchingGrindMerkleChannel<MC>>,
 {
-    prove_circuit_with_precompute_and_grinds::<MC>(
+    prove_circuit_with_precompute_and_grinds::<MC, B>(
         base_column_pool,
         twiddles,
         preprocessed_circuit,
@@ -218,23 +226,21 @@ where
 
 /// [`prove_circuit_with_precompute`] on `MC`'s channel wrapped in
 /// [`crate::batching_grind::BatchingGrindChannel`], armed for the proofs of work of `grinds`.
-pub fn prove_circuit_with_precompute_and_grinds<'a, MC>(
-    base_column_pool: &BaseColumnPool<SimdBackend>,
-    twiddles: &TwiddleTree<SimdBackend>,
+pub fn prove_circuit_with_precompute_and_grinds<'a, MC, B>(
+    base_column_pool: &BaseColumnPool<B>,
+    twiddles: &TwiddleTree<B>,
     preprocessed_circuit: &PreprocessedCircuit,
-    preprocessed_tree: MaybeOwned<
-        'a,
-        CommitmentTreeProver<SimdBackend, BatchingGrindMerkleChannel<MC>>,
-    >,
+    preprocessed_tree: MaybeOwned<'a, CommitmentTreeProver<B, BatchingGrindMerkleChannel<MC>>>,
     values: &[QM31],
     pcs_config: PcsConfig,
     grinds: GrindBits,
 ) -> Result<CircuitProof<MC::H>, ProvingError>
 where
     MC: MerkleChannel,
-    SimdBackend: stwo::prover::backend::BackendForChannel<MC>,
+    SimdBackend: BackendForChannel<MC>,
+    B: CircuitBackend + BackendForChannel<BatchingGrindMerkleChannel<MC>>,
 {
-    prove_circuit_on_channel::<BatchingGrindMerkleChannel<MC>>(
+    prove_circuit_on_channel::<BatchingGrindMerkleChannel<MC>, B>(
         base_column_pool,
         twiddles,
         preprocessed_circuit,
@@ -243,7 +249,7 @@ where
         pcs_config,
         |components, channel, commitment_scheme| {
             channel.arm_grinds(grinds, None);
-            let proof = prove_ex::<SimdBackend, BatchingGrindMerkleChannel<MC>>(
+            let proof = prove_ex::<B, BatchingGrindMerkleChannel<MC>>(
                 components,
                 channel,
                 commitment_scheme,
@@ -259,22 +265,22 @@ where
 
 /// The circuit prover on `MC`'s channel; `prove` runs the STARK prover on the components and
 /// returns the proof with the nonces of its grinds, if any.
-fn prove_circuit_on_channel<'a, MC>(
-    base_column_pool: &BaseColumnPool<SimdBackend>,
-    twiddles: &TwiddleTree<SimdBackend>,
+fn prove_circuit_on_channel<'a, MC, B>(
+    base_column_pool: &BaseColumnPool<B>,
+    twiddles: &TwiddleTree<B>,
     preprocessed_circuit: &PreprocessedCircuit,
-    preprocessed_tree: MaybeOwned<'a, CommitmentTreeProver<SimdBackend, MC>>,
+    preprocessed_tree: MaybeOwned<'a, CommitmentTreeProver<B, MC>>,
     values: &[QM31],
     pcs_config: PcsConfig,
     prove: impl FnOnce(
-        &[&dyn ComponentProver<SimdBackend>],
+        &[&dyn ComponentProver<B>],
         &mut MC::C,
-        CommitmentSchemeProver<'_, SimdBackend, MC>,
+        CommitmentSchemeProver<'_, B, MC>,
     ) -> Result<(ExtendedStarkProof<MC::H>, GrindNonces), ProvingError>,
 ) -> Result<CircuitProof<MC::H>, ProvingError>
 where
     MC: MerkleChannel,
-    SimdBackend: stwo::prover::backend::BackendForChannel<MC>,
+    B: CircuitBackend + BackendForChannel<MC>,
 {
     let PreprocessedCircuit {
         preprocessed_trace,
@@ -295,11 +301,8 @@ where
     let channel_salt = 0_u32;
     channel.mix_felts(&[channel_salt.into()]);
     pcs_config.mix_into(channel);
-    let mut commitment_scheme = CommitmentSchemeProver::<SimdBackend, MC>::with_memory_pool(
-        pcs_config,
-        twiddles,
-        base_column_pool,
-    );
+    let mut commitment_scheme =
+        CommitmentSchemeProver::<B, MC>::with_memory_pool(pcs_config, twiddles, base_column_pool);
 
     commitment_scheme.set_store_polynomials_coefficients();
 
@@ -330,7 +333,7 @@ where
     tree_builder.commit(channel);
 
     // Draw interaction elements.
-    let interaction_pow_nonce = SimdBackend::grind(channel, INTERACTION_POW_BITS);
+    let interaction_pow_nonce = B::grind(channel, INTERACTION_POW_BITS);
     channel.mix_u64(interaction_pow_nonce);
     let interaction_elements = CircuitInteractionElements::draw(channel);
 
@@ -350,7 +353,7 @@ where
     interaction_claim.mix_into(channel);
     tree_builder.commit(channel);
     // Component provers.
-    let circuit_components = CircuitComponents::new(
+    let circuit_components = CircuitComponents::<B>::on(
         &interaction_elements,
         &interaction_claim,
         &component_log_sizes,
